@@ -1,0 +1,607 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{geometry}
+\geometry{margin=1in}
+\usepackage{microtype}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!50!black,
+  urlcolor=blue!50!black,
+  citecolor=blue!50!black
+}
+
+\definecolor{codebg}{RGB}{248,248,248}
+\definecolor{codeframe}{RGB}{220,220,220}
+
+\lstdefinestyle{json}{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeframe},
+  breaklines=true,
+  columns=fullflexible
+}
+\lstdefinestyle{python}{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeframe},
+  breaklines=true,
+  columns=fullflexible
+}
+
+\title{Edge AI for Multimedia Surveillance:\\Pose-Guided Temporal Transformer (PGTT) Violence Detection\\\large Multi Media Processing and Analysis (MPA) --- Detailed Project Report}
+\author{Student: \underline{\hspace{6cm}} \quad Course: Multi Media Processing and Analysis}
+\date{April 17, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This project implements a small end-to-end ``AI surveillance'' prototype:
+\begin{itemize}[leftmargin=*]
+  \item A \textbf{Python real-time engine} (\texttt{streamer.py}) reads video frames, runs \textbf{YOLOv8 pose tracking} to extract 2D human keypoints, then applies a custom \textbf{Pose-Guided Temporal Transformer (PGTT)} classifier to decide whether recent motion looks like \textbf{``Fight'' vs ``NonFight''}.
+  \item A \textbf{React + Vite dashboard} (\texttt{dashboard/}) connects via \textbf{WebSocket}, displays the live annotated feed, shows a status badge, plays an alarm on threat transitions, and provides an \textbf{incident archive} view.
+  \item When a threat is detected, the engine writes a \textbf{5-second MP4 clip} to \texttt{dashboard/public/alerts/} and stores metadata (\textit{timestamp, relative file path, confidence}) in a \textbf{SQLite database} at \texttt{dashboard/public/incidents.db}.
+\end{itemize}
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\section{Introduction and course alignment}
+\subsection{Course context: Multi Media Processing and Analysis (MPA)}
+This project is designed as a course project for \textbf{Multi Media Processing and Analysis}. The system processes a \textbf{video stream} (multimedia signal), transforms it into \textbf{structured motion features} (pose keypoints over time), and performs \textbf{temporal analysis} to detect events (violence/fighting).
+
+\subsection{Chosen domain: Edge AI}
+The assigned theme is \textbf{Edge AI}. In this project, the AI inference pipeline runs \textbf{on the local machine (edge node)} rather than relying on a cloud service. The dashboard is only a visualization/control client; the core intelligence (pose extraction + classification) stays on-device.
+
+\subsection{Problem statement}
+Given a continuous video feed, detect potential \textbf{violent/fighting activity} in real time and generate an \textbf{incident record} with a short video clip that can be reviewed later.
+
+\subsection{Project objectives}
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Real-time inference}: process frames continuously and output a live status with minimal delay.
+  \item \textbf{Human-centered features}: use pose/skeleton features to reduce dependence on appearance (lighting, clothing).
+  \item \textbf{Temporal understanding}: classify activity using motion over a window of frames (not single-frame decisions).
+  \item \textbf{Operational UI}: provide a dashboard with live feed, alert status, sensitivity control (threshold), and incident archive.
+  \item \textbf{Edge-style logging}: store incident clips + metadata locally for later retrieval.
+\end{itemize}
+
+\subsection{Scope and assumptions}
+\begin{itemize}[leftmargin=*]
+  \item The current engine reads from a \textbf{local test video file} (\texttt{test\_video.mp4}) but is structured similarly to a camera pipeline.
+  \item Classification is \textbf{binary}: \texttt{NonFight} vs \texttt{Fight}.
+  \item The system is a \textbf{prototype}; it focuses on end-to-end multimedia processing and edge inference rather than large-scale deployment hardening.
+\end{itemize}
+
+\section{Project structure (what is in the folder)}
+At the repository root (\texttt{MPA\_project/}), the important artifacts are:
+
+\begin{longtable}{@{}p{0.30\linewidth}p{0.62\linewidth}@{}}
+\toprule
+\textbf{Path} & \textbf{Purpose / Observed role} \\
+\midrule
+\texttt{streamer.py} &
+Python backend ``engine''. WebSocket server on \texttt{ws://localhost:8000}. Reads frames from a video source, runs models, sends frames + status to the dashboard, and logs incidents. \\
+\texttt{models/pgtt\_model\_v2\_PRODUCTION.pth} &
+Trained PyTorch weights for the PGTT classifier (the ``Fight'' vs ``NonFight'' temporal model). \\
+\texttt{yolov8n-pose.pt} &
+Ultralytics YOLOv8 pose model weights used for keypoint detection and tracking. \\
+\texttt{dashboard/} &
+React UI (Vite). Shows live feed, logs, threshold control, archive playback from \texttt{public/alerts/}. \\
+\texttt{mpa\_new\_appproach.ipynb} &
+Colab-style notebook capturing the broader approach: dataset extraction, skeleton extraction to \texttt{.npy}, and Transformer training/inference logic. \\
+\texttt{test\_video.mp4} and other test clips &
+Sample video inputs used by the engine; \texttt{streamer.py} is configured to loop \texttt{test\_video.mp4}. \\
+\texttt{openh264-1.8.0-win64.dll} and \texttt{openh264.dll.bz2} &
+Codec-related binaries likely included to support H.264 encoding/decoding on Windows for OpenCV video writing (e.g., MP4 \texttt{avc1}). \\
+\bottomrule
+\end{longtable}
+
+\section{High-level behavior (what the system does)}
+\subsection{User-visible workflow}
+\begin{enumerate}[leftmargin=*]
+  \item Start the Python engine. It loads the YOLOv8 pose model and the PGTT Transformer weights.
+  \item Start the dashboard. The dashboard opens a WebSocket connection to \texttt{ws://localhost:8000}.
+  \item The engine continuously reads frames from a video source, annotates skeleton keypoints, and sends:
+    \begin{itemize}
+      \item base64 JPEG frame data (for display),
+      \item a \texttt{status} string,
+      \item an \texttt{is\_threat} boolean.
+    \end{itemize}
+  \item When the user changes the threat threshold in the UI, the dashboard sends a JSON message to the engine, updating the classification trigger threshold in real time.
+  \item If a threat is detected, the engine:
+    \begin{itemize}
+      \item draws a red border on the outgoing frame,
+      \item saves a 5-second MP4 clip from an internal rolling buffer,
+      \item inserts an incident record into SQLite,
+      \item the dashboard logs the event and plays a short alarm.
+    \end{itemize}
+  \item The archive tab requests incident history and plays back saved clips directly from the dashboard's static public folder.
+\end{enumerate}
+
+\subsection{Core technical idea}
+The project combines:
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Spatial pose extraction} with YOLOv8 pose (17 keypoints per person).
+  \item \textbf{Temporal modeling} with a Transformer encoder over a fixed window of 30 frames, using self-attention to classify motion patterns.
+  \item \textbf{Tracking} (YOLO \texttt{track(..., persist=True)}) so each person maintains their own rolling window of recent poses.
+\end{itemize}
+
+\subsection{System block diagram (end-to-end)}
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  node distance=12mm and 14mm,
+  box/.style={draw, rounded corners, align=center, minimum width=34mm, minimum height=10mm},
+  smallbox/.style={draw, rounded corners, align=center, minimum width=30mm, minimum height=9mm},
+  arrow/.style={-Latex, thick}
+]
+  \node[box] (src) {Video Source\\(\texttt{test\_video.mp4} / camera)};
+  \node[box, right=of src] (cv) {OpenCV Frame Loop\\Resize, Buffer};
+  \node[box, right=of cv] (yolo) {YOLOv8 Pose + Tracking\\17 keypoints, track IDs};
+  \node[box, right=of yolo] (pgtt) {PGTT Transformer\\30-frame sequence\\Fight vs NonFight};
+
+  \node[smallbox, below=of cv] (clip) {Rolling Frame Buffer\\(150 frames)};
+  \node[smallbox, below=of pgtt] (decision) {Threshold + Cooldown\\Threat event};
+
+  \node[box, below=of yolo] (ws) {WebSocket Server\\\texttt{ws://localhost:8000}};
+  \node[box, below=of ws] (ui) {React Dashboard\\Live + Archive\\Threshold slider};
+  \node[smallbox, right=of decision] (db) {SQLite DB\\\texttt{incidents.db}};
+  \node[smallbox, below=of db] (files) {Saved MP4 Clips\\\texttt{public/alerts/}};
+
+  \draw[arrow] (src) -- (cv);
+  \draw[arrow] (cv) -- (yolo);
+  \draw[arrow] (yolo) -- (pgtt);
+  \draw[arrow] (cv) -- (clip);
+  \draw[arrow] (pgtt) -- (decision);
+  \draw[arrow] (decision) -- (db);
+  \draw[arrow] (decision) -- (files);
+  \draw[arrow] (pgtt) |- (ws);
+  \draw[arrow] (ws) -- (ui);
+  \draw[arrow] (ui) -- node[right, align=center, font=\small]{threshold\\history request} (ws);
+\end{tikzpicture}
+\caption{End-to-end multimedia + Edge AI pipeline implemented by this project.}
+\end{figure}
+
+\section{Backend (Python engine): \texttt{streamer.py}}
+\subsection{Entry point and runtime}
+The engine runs a WebSocket server:
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Bind address}: \texttt{localhost}
+  \item \textbf{Port}: \texttt{8000}
+  \item \textbf{Server handler}: \texttt{stream\_camera(websocket)}
+\end{itemize}
+
+\subsection{Database and filesystem outputs}
+\subsubsection{Incident database}
+On startup of a streaming session, \texttt{init\_db()}:
+\begin{itemize}[leftmargin=*]
+  \item Ensures directory \texttt{dashboard/public/alerts/} exists.
+  \item Creates/opens SQLite DB at \texttt{dashboard/public/incidents.db}.
+  \item Creates table \texttt{incidents} if missing:
+    \begin{itemize}
+      \item \texttt{id} (autoincrement primary key)
+      \item \texttt{timestamp} (text, formatted with \texttt{time.strftime('\%I:\%M:\%S \%p')})
+      \item \texttt{file\_path} (text, relative path like \texttt{alerts/threat\_YYYYMMDD\_HHMMSS.mp4})
+      \item \texttt{confidence} (real)
+    \end{itemize}
+\end{itemize}
+
+\subsubsection{Threat clip saving}
+When a threat triggers:
+\begin{itemize}[leftmargin=*]
+  \item The engine saves a video file to \texttt{dashboard/public/alerts/}.
+  \item The file is written using OpenCV's \texttt{cv2.VideoWriter} with \texttt{fourcc='avc1'} at 30 FPS and resolution \(640\times 480\).
+  \item Insertion into SQLite stores the relative path (so the dashboard can fetch it as a static asset).
+  \item Saving is done on a background \textbf{thread} to avoid blocking the async streaming loop.
+\end{itemize}
+
+\subsection{Model loading and inference components}
+\subsubsection{YOLOv8 pose model}
+\begin{itemize}[leftmargin=*]
+  \item Model: \texttt{YOLO('yolov8n-pose.pt')}
+  \item Used per frame to obtain:
+    \begin{itemize}
+      \item bounding boxes with \texttt{track\_id}s (tracking enabled),
+      \item keypoints \texttt{xy} arrays with shape \(17\times 2\) per person.
+    \end{itemize}
+\end{itemize}
+
+\subsubsection{PGTT Transformer classifier}
+The custom neural network class \texttt{PoseTransformer} is defined inside \texttt{streamer.py}. Key design:
+\begin{itemize}[leftmargin=*]
+  \item Input per frame: 17 keypoints \(\times\) (x,y) \(= 34\) features.
+  \item Temporal window: 30 frames.
+  \item Embedding: linear projection \(34 \rightarrow d\_\text{model}\) (default \(d\_\text{model}=64\)).
+  \item Positional encoding: learned parameter of shape \(1\times 30\times 64\).
+  \item Transformer encoder: 2 layers, 4 attention heads, feedforward dim 128, dropout 0.1.
+  \item Pooling: mean over time (average across the 30 frames).
+  \item Classifier head: \(64 \rightarrow 32 \rightarrow 2\) (ReLU + dropout 0.2).
+\end{itemize}
+
+Weights are loaded from \texttt{models/pgtt\_model\_v2\_PRODUCTION.pth}. The code chooses \texttt{cuda} if available; otherwise CPU.
+
+\subsection{Frame processing pipeline (step-by-step)}
+The main loop can be understood as three stages:
+
+\subsubsection{Stage A: frame acquisition and pose tracking}
+\begin{itemize}[leftmargin=*]
+  \item The engine reads frames from a configured source:
+    \begin{itemize}
+      \item currently hardcoded to \texttt{cv2.VideoCapture('test\_video.mp4')}
+      \item if end-of-file occurs, it loops back to frame 0
+    \end{itemize}
+  \item Resizes each frame to \(640\times 480\).
+  \item Maintains \textbf{two buffers}:
+    \begin{itemize}
+      \item \textbf{Per-person pose buffer}: \(\{\texttt{track\_id} \mapsto\) deque of last 30 flattened keypoint arrays\(\}\).
+      \item \textbf{Global frame buffer}: deque of last 150 frames (\(\approx 5\) seconds at 30 FPS), used for clip saving.
+    \end{itemize}
+  \item Runs YOLO tracking:
+    \begin{itemize}
+      \item \texttt{results = yolo\_model.track(frame, persist=True, verbose=False)}
+      \item Extracts \texttt{track\_ids} and keypoint arrays.
+      \item Draws yellow keypoint circles for each person (simple visualization).
+      \item Initializes/updates \texttt{pose\_buffers[track\_id]} for each observed ID.
+    \end{itemize}
+\end{itemize}
+
+\subsubsection{Stage B: temporal classification per tracked person}
+For each active \texttt{track\_id}:
+\begin{itemize}[leftmargin=*]
+  \item If the pose buffer has accumulated 30 frames, it forms an array of shape \(30\times 34\).
+  \item Applies a \textbf{motion gate} to reduce false positives due to small YOLO jitter:
+    \[
+      \text{movement\_score} = \mathrm{mean}\big(\mathrm{std}(\text{buffer\_array}, \text{axis}=0)\big)
+    \]
+    If \(\text{movement\_score} < 2.5\), classification is skipped for that person.
+  \item Otherwise, the buffer is converted to a tensor \((1, 30, 34)\) and run through \texttt{activity\_model}.
+  \item Softmax converts logits to probabilities; index 1 is treated as \textbf{fight confidence}.
+  \item If \texttt{fight\_conf} \(>\) \texttt{CONFIDENCE\_THRESHOLD}, that person is counted as an active threat.
+\end{itemize}
+
+The engine produces a global \texttt{is\_threat} flag if any person exceeds the threshold.
+
+\subsubsection{Stage C: UI packaging and WebSocket transmission}
+For each frame, the engine:
+\begin{itemize}[leftmargin=*]
+  \item Creates a \textbf{status string}:
+    \begin{itemize}
+      \item \texttt{VIOLENCE DETECTED (...)} if threats exist
+      \item \texttt{NORMAL (... tracked)} if people are present but not threatening
+      \item \texttt{NO SUBJECTS} if no tracked IDs
+    \end{itemize}
+  \item Encodes the annotated frame as JPEG with quality 70.
+  \item Base64-encodes the JPEG and sends a JSON payload:
+\end{itemize}
+
+\begin{lstlisting}[style=json,caption={Outbound JSON payload from engine to dashboard (conceptual).}]
+{
+  "image": "data:image/jpeg;base64,<...>",
+  "status": "NORMAL (2 tracked)",
+  "is_threat": false
+}
+\end{lstlisting}
+
+\subsection{Threat triggering, cooldown, and clip saving}
+When \texttt{is\_threat} is true:
+\begin{itemize}[leftmargin=*]
+  \item The engine draws a thick red border around the frame.
+  \item It uses a \textbf{cooldown counter} to avoid repeated clip saves:
+    \begin{itemize}
+      \item If \texttt{recording\_cooldown == 0}, it triggers a save and then sets cooldown to 150 frames (\(\approx 5\) seconds).
+      \item Each subsequent frame decrements the cooldown until it returns to 0.
+    \end{itemize}
+  \item It saves the most recent 150 frames from \texttt{frame\_buffer}.
+\end{itemize}
+
+\paragraph{Important implementation note (confidence attribution).}
+The clip-saving thread records a confidence value based on the last processed \texttt{fight\_conf} variable in the loop. If multiple people are present, this may not strictly correspond to the maximum confidence among threats in that frame; it is a reasonable approximation but not guaranteed to match the ``most threatening'' track.
+
+\subsection{Inbound messages (dashboard \texorpdfstring{$\rightarrow$}{->} engine)}
+The engine also runs a \texttt{receiver()} coroutine for messages from the UI. It supports:
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Threshold update}:
+\begin{lstlisting}[style=json,caption={Inbound threshold update JSON.}]
+{ "threshold": 0.90 }
+\end{lstlisting}
+  \item \textbf{History request}:
+\begin{lstlisting}[style=json,caption={Inbound history request JSON.}]
+{ "action": "get_history" }
+\end{lstlisting}
+    The engine queries \texttt{incidents.db} and sends back:
+\begin{lstlisting}[style=json,caption={Outbound history response JSON (engine -> UI).}]
+{
+  "type": "history",
+  "data": [
+    { "time": "09:15:01 PM", "file": "alerts/threat_20260417_211501.mp4", "confidence": 0.92 }
+  ]
+}
+\end{lstlisting}
+\end{itemize}
+
+\subsection{Concurrency model and performance considerations}
+\begin{itemize}[leftmargin=*]
+  \item The engine uses \textbf{asyncio} to run \texttt{sender()} and \texttt{receiver()} concurrently per WebSocket connection.
+  \item Clip saving and DB insertion are offloaded to a \textbf{thread} to avoid blocking frame delivery.
+  \item Frame pacing is controlled by \texttt{await asyncio.sleep(0.02)} (\(\approx 50\) FPS target); actual throughput depends on model inference speed. Because YOLO + Transformer inference is non-trivial, effective FPS is typically lower than the nominal sleep rate.
+  \item The current approach sends full JPEG frames over WebSocket, which is simple but bandwidth-heavy compared to true video streaming protocols (WebRTC/RTSP/HLS).
+\end{itemize}
+
+\section{Frontend (React dashboard): \texttt{dashboard/}}
+\subsection{Tooling and dependencies}
+\begin{itemize}[leftmargin=*]
+  \item Framework: React (declared \texttt{\string^19.2.4})
+  \item Build tool: Vite (declared \texttt{\string^8.0.4})
+  \item Lint: ESLint 9
+\end{itemize}
+
+\subsection{Application state and major UI components}
+\subsubsection{Top-level state in \texttt{App.jsx}}
+The React app tracks:
+\begin{itemize}[leftmargin=*]
+  \item \texttt{frame}: latest base64 JPEG (string) or null
+  \item \texttt{status}: status text such as \texttt{SYSTEM ARMED}, \texttt{NO SUBJECTS}, \texttt{VIOLENCE DETECTED ...}, etc.
+  \item \texttt{isThreat}: boolean from backend
+  \item \texttt{logs}: a bounded list (max 50) of UI log messages
+  \item \texttt{threshold}: slider-controlled threat threshold (default 0.85)
+  \item \texttt{activeTab}: \texttt{live} or \texttt{archive}
+  \item \texttt{history}: last fetched DB records (up to 50 returned by backend)
+\end{itemize}
+
+\subsubsection{WebSocket lifecycle}
+\begin{itemize}[leftmargin=*]
+  \item On mount, the UI connects to \texttt{ws://localhost:8000}.
+  \item \textbf{On open}:
+    \begin{itemize}
+      \item updates status to \texttt{SYSTEM ARMED},
+      \item sends \texttt{\{"threshold": <value>\}} to set backend threshold,
+      \item sends \texttt{\{"action":"get\_history"\}} to populate archive.
+    \end{itemize}
+  \item \textbf{On message}:
+    \begin{itemize}
+      \item If \texttt{type === "history"}, stores history in state.
+      \item Otherwise updates \texttt{frame}, \texttt{status}, \texttt{isThreat}.
+      \item Detects threat transitions: when \texttt{isThreat} becomes true from false, it logs an alert and plays an alarm sound.
+    \end{itemize}
+  \item \textbf{On close}: resets state to offline and attempts reconnect after 5 seconds.
+\end{itemize}
+
+\subsubsection{Alarm behavior}
+The UI plays a short synthesized beep using the Web Audio API:
+\begin{itemize}[leftmargin=*]
+  \item Oscillator: sine wave, ramping 880 Hz down to 440 Hz in 0.5s
+  \item Gain: decays exponentially (quiet sci-fi ping)
+  \item Browsers may block autoplay audio; the code catches exceptions and logs an error.
+\end{itemize}
+
+\subsection{UI screens}
+\subsubsection{Live feed tab}
+\begin{itemize}[leftmargin=*]
+  \item \texttt{VideoFeed.jsx}: shows offline placeholder, waiting spinner, or the live image.
+  \item Overlay label: \texttt{REC • VIOLENCE} vs \texttt{REC • NORMAL}.
+  \item \texttt{LogPanel.jsx}: shows recent events (max 50), auto-scrolls to bottom.
+\end{itemize}
+
+\subsubsection{Incident archive tab}
+\texttt{Archive.jsx} displays records returned by the engine:
+\begin{itemize}[leftmargin=*]
+  \item Each record shows time and confidence percentage.
+  \item Video playback uses HTML \texttt{<video>} pointing to \texttt{/\{record.file\}}.
+  \item Because files are saved to \texttt{dashboard/public/alerts/}, they are served as static assets by Vite dev server (and in production build).
+\end{itemize}
+
+\subsection{UI-to-backend contract (protocol summary)}
+The effective protocol is:
+\begin{longtable}{@{}p{0.17\linewidth}p{0.22\linewidth}p{0.53\linewidth}@{}}
+\toprule
+\textbf{Direction} & \textbf{Message kind} & \textbf{Fields and meaning} \\
+\midrule
+UI $\rightarrow$ Engine & Threshold update & \texttt{\{"threshold": number\}}. Float in range \([0,1]\) (UI slider uses 0.50--0.99). \\
+UI $\rightarrow$ Engine & History request & \texttt{\{"action":"get\_history"\}}. Engine returns last 50 incidents. \\
+\midrule
+Engine $\rightarrow$ UI & Live frame update & \texttt{image} (data URL), \texttt{status} (string), \texttt{is\_threat} (boolean). \\
+Engine $\rightarrow$ UI & History response & \texttt{\{"type":"history","data":[...]\}} where each row contains \texttt{time}, \texttt{file}, \texttt{confidence}. \\
+\bottomrule
+\end{longtable}
+
+\section{Notebook (\texttt{mpa\_new\_appproach.ipynb}): model development context}
+The notebook captures the broader pipeline used to produce the PGTT model:
+\begin{itemize}[leftmargin=*]
+  \item Mounted Google Drive (Colab workflow).
+  \item Installed \texttt{ultralytics}, \texttt{opencv-python}, \texttt{numpy}.
+  \item Defined a \textbf{SkeletonDataset} which loads extracted sequences from \texttt{.npy} files, pads/truncates to 30 frames, and assigns labels based on folder structure:
+    \begin{itemize}
+      \item \texttt{Fight/} $\rightarrow$ label 1
+      \item \texttt{NonFight/} $\rightarrow$ label 0
+    \end{itemize}
+  \item Defined the same \textbf{PoseTransformer} architecture used in production code.
+  \item Extracted pose sequences from videos (e.g., RWF-2000 dataset) by running YOLO pose model per frame and writing sequences of 30 frames \(\times\) 34 features to disk.
+\end{itemize}
+
+This notebook is useful as a \textbf{design document and training prototype}. The production runtime code (\texttt{streamer.py}) is a deployment-style version of the same concept.
+
+\subsection{Training-data representation (important for MPA)}
+The notebook establishes a clear intermediate representation that is typical in multimedia analysis pipelines:
+\begin{itemize}[leftmargin=*]
+  \item Each video is converted into a fixed-length \textbf{pose sequence tensor}: \(30 \times 34\).
+  \item Each of the 30 time steps contains 34 features: \((x_1,y_1,\dots,x_{17},y_{17})\).
+  \item Sequences are stored as \texttt{.npy} files; the dataset loader pads with zeros or truncates to keep a constant temporal dimension.
+\end{itemize}
+This representation converts a high-bandwidth signal (raw RGB video) into a compact, semantically meaningful time series, which is an important concept in MPA (feature extraction + dimensionality reduction for downstream learning).
+
+\section{How to run the project (practical steps)}
+\subsection{Backend prerequisites (Python)}
+The engine requires Python packages:
+\begin{itemize}[leftmargin=*]
+  \item \texttt{opencv-python} (cv2)
+  \item \texttt{websockets}
+  \item \texttt{ultralytics}
+  \item \texttt{torch}
+  \item \texttt{numpy}
+\end{itemize}
+\texttt{sqlite3}, \texttt{asyncio}, \texttt{threading}, \texttt{base64}, \texttt{json}, \texttt{os}, \texttt{time} are from the Python standard library.
+
+\paragraph{Start the engine.}
+From the project root:
+\begin{lstlisting}[style=python,caption={Run the Python engine.}]
+python streamer.py
+\end{lstlisting}
+You should see logs indicating model loading and the server listening on \texttt{ws://localhost:8000}.
+
+\subsection{Frontend prerequisites (Node)}
+\paragraph{Install dependencies and run dev server.}
+From \texttt{dashboard/}:
+\begin{lstlisting}[style=python,caption={Run the React dashboard.}]
+npm install
+npm run dev
+\end{lstlisting}
+Then open the local URL that Vite prints (commonly \texttt{http://localhost:5173}).
+
+\subsection{End-to-end run order}
+\begin{enumerate}[leftmargin=*]
+  \item Start \texttt{python streamer.py}.
+  \item Start \texttt{npm run dev} in \texttt{dashboard/}.
+  \item Open dashboard in browser; it should connect automatically and display \texttt{SYSTEM ARMED}.
+\end{enumerate}
+
+\section{Key configuration points and knobs}
+\begin{longtable}{@{}p{0.32\linewidth}p{0.58\linewidth}@{}}
+\toprule
+\textbf{Knob / Variable} & \textbf{Meaning / effect} \\
+\midrule
+\texttt{CONFIDENCE\_THRESHOLD} & Default 0.85. Global trigger for threat detection. The UI can update it live. \\
+\texttt{SEQUENCE\_LENGTH} (implicit) & Pose buffer length per track. Implemented as a deque with \texttt{maxlen=30}. \\
+\texttt{movement\_score < 2.5} gate & If a person is mostly still, skip classification for them (reduces jitter-triggered false positives). \\
+\texttt{frame\_buffer maxlen=150} & Rolling buffer used to save \(\approx 5\) seconds of video at 30 FPS. \\
+\texttt{recording\_cooldown=150} & Cooldown frames after saving an incident to prevent repeated saves. \\
+Video source & Currently hardcoded to \texttt{test\_video.mp4}. Can be replaced with camera index or RTSP stream if OpenCV supports it. \\
+\bottomrule
+\end{longtable}
+
+\section{Evaluation plan (what to measure and how)}
+For an MPA + Edge AI project, evaluation should include \textbf{both} accuracy-style metrics and system/performance metrics.
+
+\subsection{Detection/classification metrics}
+If a labeled test set is available (e.g., short clips labeled Fight/NonFight), recommended metrics:
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Confusion matrix}: TP, FP, TN, FN.
+  \item \textbf{Accuracy} and \textbf{balanced accuracy} (useful if classes are imbalanced).
+  \item \textbf{Precision / Recall / F1-score} for the Fight class (safety-critical class).
+  \item \textbf{ROC curve / AUC} by sweeping the threshold (the UI threshold slider already supports this concept).
+\end{itemize}
+
+\subsection{Event-level (incident) metrics}
+Because the system logs incidents, you can evaluate at the incident/event level:
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Time-to-detect}: delay from the start of a fight event until the first threat trigger.
+  \item \textbf{False incident rate}: how often incidents are created during non-fight activities.
+  \item \textbf{Duplicate incidents}: how often the same event generates multiple saved clips (cooldown helps reduce this).
+\end{itemize}
+
+\subsection{Edge performance metrics}
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Throughput (FPS)}: average processed frames per second end-to-end.
+  \item \textbf{Latency}: time from frame capture to UI display (includes inference + encoding + network + rendering).
+  \item \textbf{Resource usage}: CPU, GPU, RAM. (Important for edge feasibility.)
+  \item \textbf{Bandwidth}: size of JPEG payloads over WebSocket per second (depends on JPEG quality and FPS).
+\end{itemize}
+
+\subsection{Suggested experiments (easy to run with this code)}
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Threshold sweep}: set threshold from 0.50 to 0.99 and observe trade-offs (FP vs FN) and number of incidents.
+  \item \textbf{Motion-gate ablation}: change the movement gate threshold (2.5) and evaluate jitter sensitivity.
+  \item \textbf{Resolution vs performance}: test different resize dimensions and measure FPS/latency vs detection stability.
+  \item \textbf{Multi-person stress test}: use a clip with multiple people and verify per-track buffering works as expected.
+\end{itemize}
+
+\section{Limitations, edge cases, and risks}
+\subsection{Model and data limitations}
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Pose-only classification}: The PGTT model uses only 2D keypoint coordinates; it ignores appearance cues. This can be robust to lighting but may confuse similar motions (sports vs fights) depending on training.
+  \item \textbf{Camera geometry}: Raw pixel coordinates are used. If camera zoom/resolution changes, the distribution of coordinates changes; a normalization strategy (e.g., relative to torso size or bounding box) could improve generalization.
+  \item \textbf{Motion gate}: The \texttt{movement\_score} heuristic may suppress legitimate threats with subtle motion or may fail to suppress jitter in some conditions.
+\end{itemize}
+
+\subsection{System limitations}
+\begin{itemize}[leftmargin=*]
+  \item \textbf{WebSocket JPEG streaming} is simple but inefficient. Scaling to many clients or higher resolutions would be costly.
+  \item \textbf{Hardcoded paths} assume the engine is run from the project root so relative paths resolve (e.g., \texttt{dashboard/public/...}).
+  \item \textbf{Codec dependency} on Windows may be fragile: OpenCV MP4 writing with \texttt{'avc1'} can fail if the codec is unavailable.
+  \item \textbf{Single-process design}: model inference, encoding, and IO are in one process; high CPU/GPU load may reduce responsiveness.
+\end{itemize}
+
+\subsection{Security and privacy considerations}
+\begin{itemize}[leftmargin=*]
+  \item The engine listens on \texttt{localhost} only, which limits exposure, but the dashboard can still be accessed locally.
+  \item Saved incident clips are stored in a web-served public directory; anyone with access to the dashboard URL can fetch them.
+  \item Real deployments must consider consent, retention policies, and secure access controls.
+\end{itemize}
+
+\section{Suggested improvements (engineering roadmap)}
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Normalize keypoints}: convert to body-centric coordinates (e.g., hip-centered, scale-normalized) to improve robustness across cameras.
+  \item \textbf{Better confidence aggregation}: store the maximum threat confidence among active tracks when saving incidents.
+  \item \textbf{Multiple incident severities}: use thresholds for warning vs critical.
+  \item \textbf{Streaming optimization}: replace base64 JPEG with MJPEG over HTTP, WebRTC, or sending only keypoints + drawing on the client.
+  \item \textbf{Packaging}: add \texttt{requirements.txt} (Python) and a root \texttt{README.md} describing run steps.
+  \item \textbf{Testing}: add a recorded test to ensure history logging and archive playback work end-to-end.
+\end{itemize}
+
+\section{Appendix A: Minimal pseudo-code summary}
+\begin{lstlisting}[style=python,caption={Conceptual logic of the backend loop (high-level).}]
+load YOLO pose model
+load PoseTransformer weights
+start websocket server
+
+for each websocket connection:
+  init_db()
+  pose_buffers = {}   # per-track last 30 poses
+  frame_buffer = []   # last 150 frames
+
+  concurrently:
+    receiver(): update threshold, serve history requests
+    sender(): for each frame:
+      read/resize frame
+      append frame to frame_buffer
+      run yolo.track() -> keypoints + track_ids
+      update pose_buffers per track_id
+      for each track_id with 30 frames:
+        if motion_gate passes:
+          fight_conf = softmax(PGTT(seq))[fight]
+          if fight_conf > threshold: mark threat
+      if threat and not in cooldown:
+        save last 5 sec clip, insert into sqlite
+      send jpeg + status + is_threat over websocket
+\end{lstlisting}
+
+\section{Appendix B: Short ``Edge AI'' justification paragraph (ready to paste)}
+\textit{This project is an Edge AI system because the complete inference pipeline runs locally: frames are acquired and processed on-device, pose features are extracted using a compact YOLOv8 pose model, temporal activity recognition is performed with a lightweight Transformer, and decisions are produced in real time without calling any cloud API. The system emphasizes edge constraints such as latency, compute budget, and privacy (video does not leave the device), while still providing an operator-facing dashboard for monitoring and incident review.}
+
+\section{References (informal)}
+\begin{itemize}[leftmargin=*]
+  \item Ultralytics YOLOv8 (Pose): used for keypoint detection and tracking in \texttt{streamer.py}.
+  \item PyTorch Transformer encoder: used to implement the PGTT temporal classifier.
+  \item (Notebook) RWF-2000-style workflow: skeleton extraction and sequence modeling for fight recognition.
+\end{itemize}
+
+\end{document}
+
